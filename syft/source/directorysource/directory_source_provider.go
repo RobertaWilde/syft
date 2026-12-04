@@ -10,20 +10,22 @@ import (
 	"github.com/anchore/syft/syft/source"
 )
 
-func NewSourceProvider(path string, exclude source.ExcludeConfig, alias source.Alias, basePath string) source.Provider {
+func NewSourceProvider(path string, exclude source.ExcludeConfig, alias source.Alias, basePath string, enforceBoundary bool) source.Provider {
 	return &directorySourceProvider{
-		path:     path,
-		basePath: basePath,
-		exclude:  exclude,
-		alias:    alias,
+		path:            path,
+		basePath:        basePath,
+		exclude:         exclude,
+		alias:           alias,
+		enforceBoundary: enforceBoundary,
 	}
 }
 
 type directorySourceProvider struct {
-	path     string
-	basePath string
-	exclude  source.ExcludeConfig
-	alias    source.Alias
+	path            string
+	basePath        string
+	exclude         source.ExcludeConfig
+	alias           source.Alias
+	enforceBoundary bool
 }
 
 func (l directorySourceProvider) Name() string {
@@ -48,10 +50,11 @@ func (l directorySourceProvider) Provide(_ context.Context) (source.Source, erro
 
 	return New(
 		Config{
-			Path:    location,
-			Base:    basePath(l.basePath, location),
-			Exclude: l.exclude,
-			Alias:   l.alias,
+			Path:            location,
+			Base:            basePath(l.basePath, location),
+			Exclude:         l.exclude,
+			Alias:           l.alias,
+			EnforceBoundary: &l.enforceBoundary,
 		},
 	)
 }

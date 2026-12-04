@@ -238,6 +238,7 @@ func getSource(ctx context.Context, opts *options.Catalog, userInput string, sou
 			Paths: opts.Exclusions,
 		}).
 		WithBasePath(opts.Source.BasePath).
+		WithEnforceBoundary(opts.Source.BoundaryEnforced()).
 		WithSources(sources...).
 		WithDefaultImagePullSource(opts.Source.Image.DefaultPullSource)
 

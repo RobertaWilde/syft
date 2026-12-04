@@ -14,13 +14,14 @@ import (
 )
 
 type sourceConfig struct {
-	Name     string      `json:"name" yaml:"name" mapstructure:"name"`
-	Version  string      `json:"version" yaml:"version" mapstructure:"version"`
-	Supplier string      `json:"supplier" yaml:"supplier" mapstructure:"supplier"`
-	Source   string      `json:"source" yaml:"source" mapstructure:"source"`
-	BasePath string      `yaml:"base-path" json:"base-path" mapstructure:"base-path"` // specify base path for all file paths
-	File     fileSource  `json:"file" yaml:"file" mapstructure:"file"`
-	Image    imageSource `json:"image" yaml:"image" mapstructure:"image"`
+	Name            string      `json:"name" yaml:"name" mapstructure:"name"`
+	Version         string      `json:"version" yaml:"version" mapstructure:"version"`
+	Supplier        string      `json:"supplier" yaml:"supplier" mapstructure:"supplier"`
+	Source          string      `json:"source" yaml:"source" mapstructure:"source"`
+	BasePath        string      `yaml:"base-path" json:"base-path" mapstructure:"base-path"` // specify base path for all file paths
+	EnforceBoundary *bool       `yaml:"enforce-boundary" json:"enforce-boundary" mapstructure:"enforce-boundary"`
+	File            fileSource  `json:"file" yaml:"file" mapstructure:"file"`
+	Image           imageSource `json:"image" yaml:"image" mapstructure:"image"`
 }
 
 type fileSource struct {
@@ -37,6 +38,7 @@ func (o *sourceConfig) DescribeFields(descriptions clio.FieldDescriptionSet) {
 	descriptions.Add(&o.File.Digests, `the file digest algorithms to use on the scanned file (options: "md5", "sha1", "sha224", "sha256", "sha384", "sha512")`)
 	descriptions.Add(&o.Image.DefaultPullSource, `allows users to specify which image source should be used to generate the sbom
 valid values are: registry, docker, podman, containers-storage`)
+	descriptions.Add(&o.EnforceBoundary, `for directory scans, do not follow symlinks that resolve outside of the scan root and do not cross into other devices (mount points); set to false to restore legacy symlink-following behavior`)
 }
 
 type imageSource struct {
@@ -49,11 +51,18 @@ func defaultSourceConfig() sourceConfig {
 	for _, alg := range sourceproviders.DefaultConfig().DigestAlgorithms {
 		digests = append(digests, alg.String())
 	}
+	enforceBoundary := sourceproviders.DefaultConfig().EnforceBoundary
 	return sourceConfig{
 		File: fileSource{
 			Digests: digests,
 		},
+		EnforceBoundary: &enforceBoundary,
 	}
+}
+
+// BoundaryEnforced reports whether directory scan boundary enforcement is enabled. It defaults to true.
+func (c sourceConfig) BoundaryEnforced() bool {
+	return c.EnforceBoundary == nil || *c.EnforceBoundary
 }
 
 func (c *fileSource) PostLoad() error {

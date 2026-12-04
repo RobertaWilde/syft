@@ -25,16 +25,33 @@ type directoryIndexer struct {
 	base              string
 	pathIndexVisitors []PathIndexVisitor
 	errPaths          map[string]error
+	skippedLinks      []SkippedLink
 	tree              filetree.ReadWriter
 	index             filetree.Index
+	boundary          *boundaryGuard
 }
 
 func newDirectoryIndexer(path, base string, visitors ...PathIndexVisitor) *directoryIndexer {
+	return newDirectoryIndexerWithBoundary(path, base, true, visitors...)
+}
+
+func newDirectoryIndexerWithBoundary(path, base string, enforceBoundary bool, visitors ...PathIndexVisitor) *directoryIndexer {
+	var guard *boundaryGuard
+	if enforceBoundary {
+		guard = newBoundaryGuard(path)
+	}
+	return newDirectoryIndexerWithGuard(path, base, guard, visitors...)
+}
+
+// newDirectoryIndexerWithGuard wires a caller-provided boundary guard (used to simulate mount points in
+// tests). A nil guard disables boundary enforcement entirely.
+func newDirectoryIndexerWithGuard(path, base string, guard *boundaryGuard, visitors ...PathIndexVisitor) *directoryIndexer {
 	i := &directoryIndexer{
-		path:  path,
-		base:  base,
-		tree:  filetree.New(),
-		index: filetree.NewIndex(),
+		path:     path,
+		base:     base,
+		tree:     filetree.New(),
+		index:    filetree.NewIndex(),
+		boundary: guard,
 		pathIndexVisitors: append(
 			[]PathIndexVisitor{
 				requireFileInfo,
@@ -51,6 +68,7 @@ func newDirectoryIndexer(path, base string, visitors ...PathIndexVisitor) *direc
 		[]PathIndexVisitor{
 			i.disallowRevisitingVisitor,
 			i.disallowFileAccessErr,
+			i.disallowCrossingBoundary,
 		},
 		i.pathIndexVisitors...,
 	)
@@ -311,7 +329,55 @@ func (r *directoryIndexer) isFileAccessErr(path string, err error) bool {
 	return false
 }
 
-func (r directoryIndexer) addPathToIndex(p string, info os.FileInfo) (string, error) {
+// recordSkippedLink remembers a boundary violation and emits a warning so skipped links are visible in logs
+// as well as through SkippedLinks().
+func (r *directoryIndexer) recordSkippedLink(skipped SkippedLink) {
+	fields := []any{"path", skipped.Path, "reason", string(skipped.Reason)}
+	if skipped.LinkTarget != "" {
+		fields = append(fields, "target", skipped.LinkTarget)
+	}
+	log.WithFields(fields...).Warn("skipping path outside of scan boundary")
+	r.skippedLinks = append(r.skippedLinks, skipped)
+}
+
+// SkippedLinks returns every symlink or mount point the indexer deliberately did not traverse.
+func (r *directoryIndexer) SkippedLinks() []SkippedLink {
+	return append([]SkippedLink(nil), r.skippedLinks...)
+}
+
+// disallowCrossingBoundary enforces that a directory walk never leaves the scanned subtree:
+//   - real directories on another device than the root are mount points (or bind mounts); descending into
+//     them would read a different filesystem, so the directory subtree is pruned
+//   - symlinks are checked against the resolved target in addSymlinkToIndex, since the link node itself must
+//     remain in the tree for catalogers even when its target is out of bounds
+func (r *directoryIndexer) disallowCrossingBoundary(_, givenPath string, info os.FileInfo, _ error) error {
+	if r.boundary == nil || info == nil {
+		return nil
+	}
+
+	if file.TypeFromMode(info.Mode()) != file.TypeDirectory {
+		return nil
+	}
+
+	// the scan root itself defines the reference device and must always be indexed, even when the walk
+	// reaches it through an additional-root scheduling round
+	if r.boundary.isRoot(givenPath) {
+		return nil
+	}
+
+	if !r.boundary.crossesDevice(givenPath) {
+		return nil
+	}
+
+	r.recordSkippedLink(SkippedLink{
+		Path:   givenPath,
+		Reason: SkipReasonCrossDevice,
+	})
+
+	return fs.SkipDir
+}
+
+func (r *directoryIndexer) addPathToIndex(p string, info os.FileInfo) (string, error) {
 	switch t := file.TypeFromMode(info.Mode()); t {
 	case file.TypeSymLink:
 		return r.addSymlinkToIndex(p, info)
@@ -324,7 +390,7 @@ func (r directoryIndexer) addPathToIndex(p string, info os.FileInfo) (string, er
 	}
 }
 
-func (r directoryIndexer) addDirectoryToIndex(p string, info os.FileInfo) error {
+func (r *directoryIndexer) addDirectoryToIndex(p string, info os.FileInfo) error {
 	ref, err := r.tree.AddDir(file.Path(p))
 	if err != nil {
 		return err
@@ -336,7 +402,7 @@ func (r directoryIndexer) addDirectoryToIndex(p string, info os.FileInfo) error 
 	return nil
 }
 
-func (r directoryIndexer) addFileToIndex(p string, info os.FileInfo) error {
+func (r *directoryIndexer) addFileToIndex(p string, info os.FileInfo) error {
 	ref, err := r.tree.AddFile(file.Path(p))
 	if err != nil {
 		return err
@@ -348,7 +414,7 @@ func (r directoryIndexer) addFileToIndex(p string, info os.FileInfo) error {
 	return nil
 }
 
-func (r directoryIndexer) addSymlinkToIndex(p string, info os.FileInfo) (string, error) {
+func (r *directoryIndexer) addSymlinkToIndex(p string, info os.FileInfo) (string, error) {
 	linkTarget, err := os.Readlink(p)
 	if err != nil {
 		nativePath := p
@@ -359,6 +425,20 @@ func (r directoryIndexer) addSymlinkToIndex(p string, info os.FileInfo) (string,
 		linkTarget, err = filepath.EvalSymlinks(nativePath)
 		if err != nil {
 			return "", fmt.Errorf("unable to readlink for path=%q: %w", p, err)
+		}
+	}
+
+	// Boundary enforcement must be evaluated against the real operating-system target of the link, before
+	// any base/chroot path rewriting below. The rewritten path is a virtual location inside the scan root and
+	// would hide an escape such as "../../etc" or "/host/path". When the resolved target is outside the root
+	// we still add the link node to the tree (so catalogers observe it) but never schedule the target as a new
+	// root, which is what would otherwise make the walk read host files.
+	externalTarget := ""
+	if r.boundary != nil {
+		if realTarget, resolveErr := resolveSymlinkTarget(p); resolveErr == nil {
+			if !r.boundary.withinRoot(realTarget) {
+				externalTarget = realTarget
+			}
 		}
 	}
 
@@ -432,6 +512,15 @@ func (r directoryIndexer) addSymlinkToIndex(p string, info os.FileInfo) (string,
 	// syft parsing there.
 	if _, err := os.Stat(targetAbsPath); err != nil && errors.Is(err, os.ErrNotExist) {
 		log.Debugf("link %s points to unresolved path %s, ignoring target as new root", p, targetAbsPath)
+		targetAbsPath = ""
+	}
+
+	if externalTarget != "" {
+		r.recordSkippedLink(SkippedLink{
+			Path:       p,
+			LinkTarget: externalTarget,
+			Reason:     SkipReasonExternalSymlink,
+		})
 		targetAbsPath = ""
 	}
 

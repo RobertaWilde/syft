@@ -29,6 +29,16 @@ type Config struct {
 	Base    string
 	Exclude source.ExcludeConfig
 	Alias   source.Alias
+	// EnforceBoundary keeps the walk inside the scan root: symlinks that resolve outside the root are not
+	// followed and mount points on another device are not crossed. It defaults to true; set to false to
+	// restore the legacy behavior of following links beyond the scan root.
+	EnforceBoundary *bool
+}
+
+// boundaryEnforced reports whether boundary enforcement is active. Enforcement is opt-out, so a nil
+// (unset) value is treated as enabled.
+func (c Config) boundaryEnforced() bool {
+	return c.EnforceBoundary == nil || *c.EnforceBoundary
 }
 
 type directorySource struct {
@@ -109,7 +119,7 @@ func (s *directorySource) FileResolver(_ source.Scope) (file.Resolver, error) {
 	// this should be the only file resolver that might have overlap with where files are cached
 	exclusionFunctions = append(exclusionFunctions, excludeCachePathVisitors()...)
 
-	res, err := fileresolver.NewFromDirectory(s.config.Path, s.config.Base, exclusionFunctions...)
+	res, err := fileresolver.NewFromDirectoryWithBoundary(s.config.Path, s.config.Base, s.config.boundaryEnforced(), exclusionFunctions...)
 	if err != nil {
 		return nil, fmt.Errorf("unable to create directory resolver: %w", err)
 	}

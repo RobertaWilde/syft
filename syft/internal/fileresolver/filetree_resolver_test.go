@@ -491,6 +491,10 @@ func TestDirectoryResolver_FilesByPath_request_response(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
+			// every case whose link target resolves outside of the scan root must be contained by the
+			// boundary guard instead of being followed
+			outsideRoot := strings.Contains(c.name, "(outside of root)")
+
 			if c.expectedAccessPath == "" {
 				c.expectedAccessPath = c.expectedRealPath
 			}
@@ -511,6 +515,10 @@ func TestDirectoryResolver_FilesByPath_request_response(t *testing.T) {
 
 			refs, err := resolver.FilesByPath(c.input)
 			require.NoError(t, err)
+			if outsideRoot {
+				assert.Empty(t, refs, "external symlink target must not be reachable within the scan root")
+				return
+			}
 			if c.expectedRealPath == "" {
 				require.Empty(t, refs)
 				return
@@ -807,23 +815,18 @@ func TestDirectoryResolverDoesNotIgnoreRelativeSystemPaths(t *testing.T) {
 	// all paths should be found (non filtering matches a path)
 	locations, err := resolver.FilesByGlob("**/place")
 	assert.NoError(t, err)
-	// 4: within target/
-	// 1: target/link --> relative path to "place" // NOTE: this is filtered out since it not unique relative to outside_root/link_target/place
-	// 1: outside_root/link_target/place
-	assert.Len(t, locations, 6)
+	// the 5 "place" files within target/ must still all be cataloged (zero missed scans), while the
+	// symlink at target/link/a-symlink points outside of the root and must not drag outside_root/ into the scan
+	assert.Len(t, locations, 5)
 
-	// ensure that symlink indexing outside of root worked
-	testLocation := "testdata/system_paths/outside_root/link_target/place"
-	ok := false
+	// ensure that symlink indexing outside of root no longer leaks host files into the result
 	for _, location := range locations {
-		if strings.HasSuffix(location.RealPath, testLocation) {
-			ok = true
-		}
+		assert.NotContains(t, location.RealPath, "outside_root",
+			"external symlink target must not be indexed")
 	}
 
-	if !ok {
-		t.Fatalf("could not find test location=%q", testLocation)
-	}
+	// the external link itself is still present in the tree so catalogers can observe it
+	assert.True(t, resolver.HasPath("link/a-symlink"))
 }
 
 func Test_directoryResolver_FilesByMIMEType(t *testing.T) {
@@ -937,13 +940,24 @@ func Test_IndexingNestedSymLinksOutsideOfRoot(t *testing.T) {
 	require.NoError(t, err)
 	assert.Len(t, locations, 1)
 
-	// check that we can access the same file via 2 symlinks (link_to_link_to_readme -> link_to_readme -> readme)
+	// the link chain (link_to_link_to_readme -> ../outside/link_to_readme -> readme) resolves outside of the
+	// scan root, so it must not be followed and no external file may be reachable through it
 	locations, err = resolver.FilesByPath("./link_to_link_to_readme")
 	require.NoError(t, err)
-	assert.Len(t, locations, 1)
+	assert.Empty(t, locations)
 
-	// something looks wrong here
-	t.Failed()
+	// the out-of-bounds link itself is still indexed as a symlink so catalogers can observe it
+	assert.True(t, resolver.HasPath("link_to_link_to_readme"))
+
+	// and the boundary decision must be explicitly recorded on the indexer
+	indexer := newDirectoryIndexer("./testdata/symlinks-multiple-roots/root", "")
+	_, _, err = indexer.build()
+	require.NoError(t, err)
+	require.NotEmpty(t, indexer.SkippedLinks())
+	for _, skipped := range indexer.SkippedLinks() {
+		assert.Equal(t, SkipReasonExternalSymlink, skipped.Reason)
+		assert.True(t, strings.HasSuffix(filepath.ToSlash(skipped.Path), "symlinks-multiple-roots/root/link_to_link_to_readme"))
+	}
 }
 
 func Test_RootViaSymlink(t *testing.T) {

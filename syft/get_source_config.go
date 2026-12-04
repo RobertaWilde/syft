@@ -57,6 +57,13 @@ func (c *GetSourceConfig) WithBasePath(basePath string) *GetSourceConfig {
 	return c
 }
 
+// WithEnforceBoundary toggles directory scan boundary enforcement. When enabled (the default), symlinks that
+// resolve outside of the scan root are not followed and mount points on another device are not crossed.
+func (c *GetSourceConfig) WithEnforceBoundary(enforce bool) *GetSourceConfig {
+	c.SourceProviderConfig = c.SourceProviderConfig.WithEnforceBoundary(enforce)
+	return c
+}
+
 func (c *GetSourceConfig) WithSources(sources ...string) *GetSourceConfig {
 	c.Sources = sources
 	return c

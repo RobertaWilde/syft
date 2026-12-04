@@ -199,10 +199,6 @@ func TestDirectoryIndexer_index(t *testing.T) {
 			name: "has symlink",
 			path: "testdata/system_paths/target/link/a-symlink",
 		},
-		{
-			name: "has symlink target",
-			path: "testdata/system_paths/outside_root/link_target/place",
-		},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -222,6 +218,21 @@ func TestDirectoryIndexer_index(t *testing.T) {
 			assert.Equal(t, info.Mode(), entry.Mode)
 		})
 	}
+
+	t.Run("external symlink target is not indexed", func(t *testing.T) {
+		// the link itself must remain visible to catalogers...
+		assert.True(t, tree.HasPath(indexedPath(t, "testdata/system_paths/target/link/a-symlink")))
+
+		// ...but its target, which lives outside of the scan root, must never be indexed
+		assert.False(t, tree.HasPath(indexedPath(t, "testdata/system_paths/outside_root/link_target/place")))
+
+		// and the boundary decision must be explicitly recorded
+		require.Len(t, indexer.SkippedLinks(), 1)
+		skipped := indexer.SkippedLinks()[0]
+		assert.Equal(t, SkipReasonExternalSymlink, skipped.Reason)
+		assert.True(t, strings.HasSuffix(filepath.ToSlash(skipped.Path), "testdata/system_paths/target/link/a-symlink"))
+		assert.True(t, strings.HasSuffix(filepath.ToSlash(skipped.LinkTarget), "testdata/system_paths/outside_root/link_target"))
+	})
 }
 
 func TestDirectoryIndexer_index_for_AncestorSymlinks(t *testing.T) {

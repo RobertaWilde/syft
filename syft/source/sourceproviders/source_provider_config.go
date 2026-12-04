@@ -15,6 +15,9 @@ type Config struct {
 	Exclude          source.ExcludeConfig
 	DigestAlgorithms []crypto.Hash
 	BasePath         string
+	// EnforceBoundary constrains directory scans to the scan root (no external symlinks, no crossing
+	// device/mount-point boundaries). It defaults to true.
+	EnforceBoundary bool
 }
 
 func (c *Config) WithAlias(alias source.Alias) *Config {
@@ -47,10 +50,16 @@ func (c *Config) WithBasePath(basePath string) *Config {
 	return c
 }
 
+func (c *Config) WithEnforceBoundary(enforce bool) *Config {
+	c.EnforceBoundary = enforce
+	return c
+}
+
 func DefaultConfig() *Config {
 	return &Config{
 		DigestAlgorithms: []crypto.Hash{
 			crypto.SHA256,
 		},
+		EnforceBoundary: true,
 	}
 }

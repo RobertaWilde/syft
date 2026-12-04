@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -602,4 +603,61 @@ func Test_cleanDirPath(t *testing.T) {
 			assert.Equal(t, tt.want, cleanDirPath(tt.path, tt.base))
 		})
 	}
+}
+
+func TestDirectorySource_BoundaryEnforcement(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fixtures rely on posix symlinks")
+	}
+
+	base := t.TempDir()
+	root := filepath.Join(base, "root")
+	host := filepath.Join(base, "host")
+	require.NoError(t, os.MkdirAll(filepath.Join(root, "app"), 0o755))
+	require.NoError(t, os.MkdirAll(host, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(root, "app", "normal.txt"), []byte("ok"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(host, "secret.txt"), []byte("host"), 0o644))
+	require.NoError(t, os.Symlink(filepath.Join(host, "secret.txt"), filepath.Join(root, "app", "leak")))
+
+	t.Run("enabled by default blocks external links and records the skip", func(t *testing.T) {
+		src, err := New(Config{Path: root})
+		require.NoError(t, err)
+
+		resolver, err := src.FileResolver(source.SquashedScope)
+		require.NoError(t, err)
+
+		// the in-scope file is still reachable (zero missed scans)
+		normal, err := resolver.FilesByPath("app/normal.txt")
+		require.NoError(t, err)
+		assert.Len(t, normal, 1)
+
+		// the external symlink target is not reachable through the resolver
+		leak, err := resolver.FilesByPath("app/leak")
+		require.NoError(t, err)
+		assert.Empty(t, leak)
+
+		dirResolver, ok := resolver.(*fileresolver.Directory)
+		require.True(t, ok)
+		skipped := dirResolver.SkippedLinks()
+		require.Len(t, skipped, 1)
+		assert.Equal(t, fileresolver.SkipReasonExternalSymlink, skipped[0].Reason)
+		assert.True(t, strings.HasSuffix(filepath.ToSlash(skipped[0].Path), "app/leak"))
+	})
+
+	t.Run("disabled restores legacy link following", func(t *testing.T) {
+		enforce := false
+		src, err := New(Config{Path: root, EnforceBoundary: &enforce})
+		require.NoError(t, err)
+
+		resolver, err := src.FileResolver(source.SquashedScope)
+		require.NoError(t, err)
+
+		leak, err := resolver.FilesByPath("app/leak")
+		require.NoError(t, err)
+		assert.Len(t, leak, 1)
+
+		dirResolver, ok := resolver.(*fileresolver.Directory)
+		require.True(t, ok)
+		assert.Empty(t, dirResolver.SkippedLinks())
+	})
 }
