@@ -215,6 +215,10 @@ func runScan(ctx context.Context, id clio.Identification, opts *scanOptions, use
 		return err
 	}
 
+	if err := writeDirectoryClassificationReport(opts.Source.DirectoryClassification, src); err != nil {
+		return err
+	}
+
 	if s == nil {
 		return fmt.Errorf("no SBOM produced for %q", userInput)
 	}
@@ -227,6 +231,11 @@ func runScan(ctx context.Context, id clio.Identification, opts *scanOptions, use
 }
 
 func getSource(ctx context.Context, opts *options.Catalog, userInput string, sources ...string) (source.Source, error) {
+	classificationConfig, err := opts.Source.DirectoryClassification.Config()
+	if err != nil {
+		return nil, err
+	}
+
 	cfg := syft.DefaultGetSourceConfig().
 		WithRegistryOptions(opts.Registry.ToOptions()).
 		WithAlias(source.Alias{
@@ -235,13 +244,13 @@ func getSource(ctx context.Context, opts *options.Catalog, userInput string, sou
 			Supplier: opts.Source.Supplier,
 		}).
 		WithExcludeConfig(source.ExcludeConfig{
-			Paths: opts.Exclusions,
+			Paths:                   opts.Exclusions,
+			DirectoryClassification: classificationConfig,
 		}).
 		WithBasePath(opts.Source.BasePath).
 		WithSources(sources...).
 		WithDefaultImagePullSource(opts.Source.Image.DefaultPullSource)
 
-	var err error
 	var platform *image.Platform
 
 	if opts.Platform != "" {

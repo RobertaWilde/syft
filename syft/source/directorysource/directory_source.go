@@ -16,6 +16,7 @@ import (
 	"github.com/anchore/syft/syft/file"
 	"github.com/anchore/syft/syft/internal/fileresolver"
 	"github.com/anchore/syft/syft/source"
+	"github.com/anchore/syft/syft/source/directoryclassification"
 	"github.com/anchore/syft/syft/source/internal"
 )
 
@@ -32,10 +33,11 @@ type Config struct {
 }
 
 type directorySource struct {
-	id       artifact.ID
-	config   Config
-	resolver file.Resolver
-	mutex    *sync.Mutex
+	id             artifact.ID
+	config         Config
+	resolver       file.Resolver
+	mutex          *sync.Mutex
+	classification *directoryclassification.Runtime
 }
 
 func NewFromPath(path string) (source.Source, error) {
@@ -52,10 +54,20 @@ func New(cfg Config) (source.Source, error) {
 		return nil, fmt.Errorf("given path is not a directory: %q", cfg.Path)
 	}
 
+	var classificationRuntime *directoryclassification.Runtime
+	if cfg.Exclude.DirectoryClassification != nil && cfg.Exclude.DirectoryClassification.Active() {
+		runtime, err := directoryclassification.NewRuntime(*cfg.Exclude.DirectoryClassification)
+		if err != nil {
+			return nil, fmt.Errorf("unable to configure directory classification: %w", err)
+		}
+		classificationRuntime = runtime
+	}
+
 	return &directorySource{
-		id:     deriveIDFromDirectory(cfg),
-		config: cfg,
-		mutex:  &sync.Mutex{},
+		id:             deriveIDFromDirectory(cfg),
+		config:         cfg,
+		mutex:          &sync.Mutex{},
+		classification: classificationRuntime,
 	}, nil
 }
 
@@ -106,6 +118,10 @@ func (s *directorySource) FileResolver(_ source.Scope) (file.Resolver, error) {
 		return nil, err
 	}
 
+	if s.classification != nil {
+		exclusionFunctions = append(exclusionFunctions, s.classification.Visit)
+	}
+
 	// this should be the only file resolver that might have overlap with where files are cached
 	exclusionFunctions = append(exclusionFunctions, excludeCachePathVisitors()...)
 
@@ -121,6 +137,15 @@ func (s *directorySource) FileResolver(_ source.Scope) (file.Resolver, error) {
 // ExcludedPaths returns the exclusion patterns this source was configured with.
 func (s directorySource) ExcludedPaths() []string {
 	return slices.Clone(s.config.Exclude.Paths)
+}
+
+// DirectoryClassificationTable returns the ledger populated while the directory
+// resolver was indexed. It is nil when classification was not configured.
+func (s *directorySource) DirectoryClassificationTable() *directoryclassification.Table {
+	if s.classification == nil {
+		return nil
+	}
+	return s.classification.Table
 }
 
 func (s *directorySource) Close() error {
