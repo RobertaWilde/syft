@@ -184,44 +184,61 @@ func TestDirectoryIndexer_index(t *testing.T) {
 	require.NoError(t, err)
 
 	tests := []struct {
-		name string
-		path string
+		name          string
+		path          string
+		expectIndexed bool
 	}{
 		{
-			name: "has dir",
-			path: "testdata/system_paths/target/home",
+			name:          "has dir",
+			path:          "testdata/system_paths/target/home",
+			expectIndexed: true,
 		},
 		{
-			name: "has path",
-			path: "testdata/system_paths/target/home/place",
+			name:          "has path",
+			path:          "testdata/system_paths/target/home/place",
+			expectIndexed: true,
 		},
 		{
-			name: "has symlink",
-			path: "testdata/system_paths/target/link/a-symlink",
+			name:          "escaping symlink itself is not in the resolvable tree",
+			path:          "testdata/system_paths/target/link/a-symlink",
+			expectIndexed: false,
 		},
 		{
-			name: "has symlink target",
-			path: "testdata/system_paths/outside_root/link_target/place",
+			name:          "symlink target outside of root is not indexed",
+			path:          "testdata/system_paths/outside_root/link_target/place",
+			expectIndexed: false,
 		},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			info, err := os.Stat(test.path)
+			p := indexedPath(t, test.path)
+			assert.Equal(t, test.expectIndexed, tree.HasPath(p))
+			if !test.expectIndexed {
+				return
+			}
+
+			// Lstat: the index stores the link's own metadata, while Stat would follow the symlink
+			info, err := os.Lstat(test.path)
 			assert.NoError(t, err)
 
-			p := indexedPath(t, test.path)
-			assert.Equal(t, true, tree.HasPath(p))
 			exists, ref, err := tree.File(p)
 			assert.Equal(t, true, exists)
-			if assert.NoError(t, err) {
+			if !assert.NoError(t, err) {
 				return
 			}
 
 			entry, err := index.Get(*ref.Reference)
 			require.NoError(t, err)
-			assert.Equal(t, info.Mode(), entry.Mode)
+			assert.Equal(t, info.Mode(), entry.Mode())
 		})
 	}
+
+	// the escaping symlink must be recorded as a boundary violation rather than silently followed
+	require.Len(t, indexer.boundaryViolations, 1)
+	violation := indexer.boundaryViolations[0]
+	assert.Contains(t, violation.LinkPath, "a-symlink")
+	assert.Contains(t, violation.ResolvedTarget, "outside_root")
+	assert.False(t, isPathWithinRoot(violation.Root, violation.ResolvedTarget))
 }
 
 func TestDirectoryIndexer_index_for_AncestorSymlinks(t *testing.T) {

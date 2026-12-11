@@ -21,17 +21,29 @@ import (
 type PathIndexVisitor func(string, string, os.FileInfo, error) error
 
 type directoryIndexer struct {
-	path              string
-	base              string
-	pathIndexVisitors []PathIndexVisitor
-	errPaths          map[string]error
-	tree              filetree.ReadWriter
-	index             filetree.Index
+	path               string
+	base               string
+	pathIndexVisitors  []PathIndexVisitor
+	errPaths           map[string]error
+	boundaryViolations []SymlinkBoundaryViolation
+	tree               filetree.ReadWriter
+	index              filetree.Index
 }
 
 func newDirectoryIndexer(path, base string, visitors ...PathIndexVisitor) *directoryIndexer {
+	// normalize to an absolute, symlink-resolved root so symlink boundary checks compare
+	// like-for-like paths. Production already resolves the root via the chroot context; this
+	// keeps direct callers consistent so a root reached through a symlink is not mistaken for
+	// its own boundary violation.
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		absPath = path
+	} else if resolved, resolveErr := filepath.EvalSymlinks(absPath); resolveErr == nil {
+		absPath = resolved
+	}
+
 	i := &directoryIndexer{
-		path:  path,
+		path:  absPath,
 		base:  base,
 		tree:  filetree.New(),
 		index: filetree.NewIndex(),
@@ -43,7 +55,8 @@ func newDirectoryIndexer(path, base string, visitors ...PathIndexVisitor) *direc
 			},
 			visitors...,
 		),
-		errPaths: make(map[string]error),
+		errPaths:           make(map[string]error),
+		boundaryViolations: []SymlinkBoundaryViolation{},
 	}
 
 	// these additional stateful visitors should be the first thing considered when walking / indexing
@@ -311,7 +324,7 @@ func (r *directoryIndexer) isFileAccessErr(path string, err error) bool {
 	return false
 }
 
-func (r directoryIndexer) addPathToIndex(p string, info os.FileInfo) (string, error) {
+func (r *directoryIndexer) addPathToIndex(p string, info os.FileInfo) (string, error) {
 	switch t := file.TypeFromMode(info.Mode()); t {
 	case file.TypeSymLink:
 		return r.addSymlinkToIndex(p, info)
@@ -324,7 +337,7 @@ func (r directoryIndexer) addPathToIndex(p string, info os.FileInfo) (string, er
 	}
 }
 
-func (r directoryIndexer) addDirectoryToIndex(p string, info os.FileInfo) error {
+func (r *directoryIndexer) addDirectoryToIndex(p string, info os.FileInfo) error {
 	ref, err := r.tree.AddDir(file.Path(p))
 	if err != nil {
 		return err
@@ -336,7 +349,7 @@ func (r directoryIndexer) addDirectoryToIndex(p string, info os.FileInfo) error 
 	return nil
 }
 
-func (r directoryIndexer) addFileToIndex(p string, info os.FileInfo) error {
+func (r *directoryIndexer) addFileToIndex(p string, info os.FileInfo) error {
 	ref, err := r.tree.AddFile(file.Path(p))
 	if err != nil {
 		return err
@@ -348,7 +361,7 @@ func (r directoryIndexer) addFileToIndex(p string, info os.FileInfo) error {
 	return nil
 }
 
-func (r directoryIndexer) addSymlinkToIndex(p string, info os.FileInfo) (string, error) {
+func (r *directoryIndexer) addSymlinkToIndex(p string, info os.FileInfo) (string, error) {
 	linkTarget, err := os.Readlink(p)
 	if err != nil {
 		nativePath := p
@@ -362,56 +375,28 @@ func (r directoryIndexer) addSymlinkToIndex(p string, info os.FileInfo) (string,
 		}
 	}
 
-	if filepath.IsAbs(linkTarget) {
-		linkTarget = filepath.Clean(linkTarget)
-		// if the link is absolute (e.g, /bin/ls -> /bin/busybox) we need to
-		// resolve relative to the root of the base directory, if it is not already
-		// prefixed with a volume name
-		if filepath.VolumeName(linkTarget) == "" {
-			linkTarget = filepath.Join(r.base, filepath.Clean(linkTarget))
-		}
-	} else {
-		// if the link is not absolute (e.g, /dev/stderr -> fd/2 ) we need to
-		// resolve it relative to the directory in question (e.g. resolve to
-		// /dev/fd/2)
-		if r.base == "" {
-			linkTarget = filepath.Join(filepath.Dir(p), linkTarget)
-		} else {
-			// if the base is set, then we first need to resolve the link,
-			// before finding it's location in the base
-			dir, err := filepath.Rel(r.base, filepath.Dir(p))
-			// if the relative path to the base contains "..",i.e. p is the parent or ancestor of the base
-			// For example:
-			// dir: "/root/asymlink" -> "/root/realdir" (linkTarget:"realdir")
-			// base: "/root/asymlink"
-			// so the relative path of /root to the "/root/asymlink" is ".."
-			// we cannot directly concatenate ".." to "/root/symlink",however,
-			// the parent directory of linkTarget should be "/root"
-			for strings.HasPrefix(dir, "..") {
-				if after, ok := strings.CutPrefix(dir, "../"); ok {
-					dir = after
-				} else {
-					dir = strings.TrimPrefix(dir, "..")
-				}
-				lastSlash := strings.LastIndex(r.base, "/")
-				if lastSlash != -1 {
-					r.base = r.base[:lastSlash]
-				}
-				// In case of the root directory
-				if r.base == "" {
-					r.base = "/"
-				}
-			}
-			if err != nil {
-				return "", fmt.Errorf("unable to resolve relative path for path=%q: %w", p, err)
-			}
-			linkTarget = filepath.Join(r.base, filepath.Clean(filepath.Join("/", dir, linkTarget)))
-		}
+	// the raw target as recorded on disk, before any base-path rewriting.
+	rawTarget := linkTarget
+	targetAbsPath, err := r.resolveLinkTarget(p, linkTarget)
+	if err != nil {
+		return "", err
+	}
+	linkTarget = targetAbsPath
+
+	// the boundary check always uses the true on-disk location the OS would open: absolute targets
+	// as-is, relative targets resolved against the directory that contains the link. This is
+	// deliberately independent of the base-pivoting used for the chroot-like tree path below, so a
+	// tampered relative link cannot hide an escape behind base ".." collapsing.
+	boundaryTarget := rawTarget
+	if !filepath.IsAbs(boundaryTarget) {
+		boundaryTarget = filepath.Clean(filepath.Join(filepath.Dir(p), boundaryTarget))
 	}
 
-	targetAbsPath := linkTarget
-	if !filepath.IsAbs(targetAbsPath) {
-		targetAbsPath = filepath.Clean(filepath.Join(path.Dir(p), linkTarget))
+	// a symlink that has been tampered with to resolve outside of the scan root is never
+	// followed or added to the resolvable tree. The boundary crossing is recorded on the indexer
+	// (which retains the link path and target) so it stays auditable but cannot be traversed.
+	if !r.guardSymlinkBoundary(p, rawTarget, boundaryTarget) {
+		return "", nil
 	}
 
 	// the tree is posix (like p), but the joins above produce native separators on windows
@@ -436,6 +421,51 @@ func (r directoryIndexer) addSymlinkToIndex(p string, info os.FileInfo) (string,
 	}
 
 	return targetAbsPath, nil
+}
+
+// resolveLinkTarget maps a symlink's on-disk target to an absolute host path using the indexer's
+// optional base path. The base is handled on a local copy because the relative-link branch walks
+// ".." segments by trimming it, which must not mutate the shared indexer state across links.
+func (r *directoryIndexer) resolveLinkTarget(p, linkTarget string) (string, error) {
+	localBase := r.base
+
+	if filepath.IsAbs(linkTarget) {
+		linkTarget = filepath.Clean(linkTarget)
+		// an absolute link (e.g. /bin/ls -> /bin/busybox) is resolved relative to the base root
+		// unless it already carries a volume name (e.g. a Windows C:\ target)
+		if filepath.VolumeName(linkTarget) == "" {
+			linkTarget = filepath.Join(localBase, filepath.Clean(linkTarget))
+		}
+	} else if localBase == "" {
+		// without a base, relative links resolve against the directory containing the link
+		linkTarget = filepath.Join(filepath.Dir(p), linkTarget)
+	} else {
+		// with a base, resolve the link relative to the link's location within the base
+		dir, err := filepath.Rel(localBase, filepath.Dir(p))
+		if err != nil {
+			return "", fmt.Errorf("unable to resolve relative path for path=%q: %w", p, err)
+		}
+		// a relative location that escapes the base with ".." walks the base upward instead of
+		// concatenating ".." onto it directly
+		for strings.HasPrefix(dir, "..") {
+			if after, ok := strings.CutPrefix(dir, "../"); ok {
+				dir = after
+			} else {
+				dir = strings.TrimPrefix(dir, "..")
+			}
+			if lastSlash := strings.LastIndex(localBase, "/"); lastSlash != -1 {
+				localBase = localBase[:lastSlash]
+			}
+			if localBase == "" {
+				localBase = "/"
+			}
+		}
+		linkTarget = filepath.Join(localBase, filepath.Clean(filepath.Join("/", dir, linkTarget)))
+	}
+
+	// every branch above already yields an absolute path; clean it without re-joining, which
+	// would incorrectly re-anchor ".." segments onto the link's parent directory
+	return filepath.Clean(linkTarget), nil
 }
 
 func (r directoryIndexer) hasBeenIndexed(p string) (bool, *file.Metadata) {

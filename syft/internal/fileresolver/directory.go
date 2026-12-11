@@ -69,3 +69,13 @@ func (r *Directory) buildIndex() error {
 func (r *Directory) String() string {
 	return fmt.Sprintf("dir:%s", r.path)
 }
+
+// SymlinkBoundaryViolations returns the symlinks encountered during indexing whose resolved
+// targets fall outside of the scan root. These links were not followed, but each attempted
+// boundary crossing is recorded here and logged at warn level.
+func (r *Directory) SymlinkBoundaryViolations() []SymlinkBoundaryViolation {
+	if r.indexer == nil {
+		return nil
+	}
+	return r.indexer.boundaryViolations
+}

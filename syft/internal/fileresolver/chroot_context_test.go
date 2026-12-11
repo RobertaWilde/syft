@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -493,9 +494,27 @@ func Test_ChrootContext_RequestResponse(t *testing.T) {
 			require.NoError(t, err)
 			require.NotNil(t, chroot)
 
+			// a relative root is normalized to an absolute, symlink-resolved root, so native paths
+			// no longer retain any symlinked prefix (e.g. root-link) from the current working directory.
+			// The chroot only maps request strings without following links: for out-of-root cases the
+			// literal link path is re-rooted onto the real root instead of being resolved to its target.
+			expectedNativePath := c.expectedNativePath
+			if !filepath.IsAbs(c.root) && c.base == "" {
+				if strings.Contains(c.name, "outside of root") {
+					// strip the symlinked root segments; the request is mapped onto the real root
+					expectedNativePath = strings.ReplaceAll(c.expectedNativePath,
+						filepath.Join(absolute, "root-link", "root-link"), absolute)
+					expectedNativePath = strings.ReplaceAll(expectedNativePath,
+						filepath.Join(absolute, "root-link"), absolute)
+				} else {
+					expectedNativePath, err = filepath.EvalSymlinks(c.expectedNativePath)
+					require.NoError(t, err)
+				}
+			}
+
 			req, err := chroot.ToNativePath(c.input)
 			require.NoError(t, err)
-			assert.Equal(t, c.expectedNativePath, req, "native path different")
+			assert.Equal(t, expectedNativePath, req, "native path different")
 
 			resp := chroot.ToChrootPath(req)
 			assert.Equal(t, c.expectedChrootPath, resp, "chroot path different")

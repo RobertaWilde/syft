@@ -67,7 +67,15 @@ func NewChrootContext(root, base, cwd string) (*ChrootContext, error) {
 }
 
 func NormalizeRootDirectory(root string) (string, error) {
-	cleanRoot, err := filepath.EvalSymlinks(root)
+	// resolve to an absolute path first: EvalSymlinks preserves a relative input as relative,
+	// which would leave a root reached through a symlink only partially resolved and desynchronize
+	// the chroot from the (absolute) indexed tree.
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		return "", fmt.Errorf("could not determine absolute path for root=%q: %w", root, err)
+	}
+
+	cleanRoot, err := filepath.EvalSymlinks(absRoot)
 	if err != nil {
 		return "", fmt.Errorf("could not evaluate root=%q symlinks: %w", root, err)
 	}

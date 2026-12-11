@@ -511,12 +511,27 @@ func TestDirectoryResolver_FilesByPath_request_response(t *testing.T) {
 
 			refs, err := resolver.FilesByPath(c.input)
 			require.NoError(t, err)
+			if strings.Contains(c.name, "outside of root") {
+				// links that resolve outside of the root must not be followed: the request returns
+				// no references and the attempted boundary crossing is recorded on the resolver
+				require.Empty(t, refs, "out-of-root symlink should not be resolvable: %s", c.name)
+				assert.NotEmpty(t, resolver.SymlinkBoundaryViolations(), "expected a recorded boundary violation: %s", c.name)
+				return
+			}
 			if c.expectedRealPath == "" {
 				require.Empty(t, refs)
 				return
 			}
 			require.Len(t, refs, 1)
-			assert.Equal(t, c.expectedRealPath, refs[0].RealPath, "real path different")
+			expectedRealPath := c.expectedRealPath
+			if !filepath.IsAbs(c.root) && filepath.IsAbs(expectedRealPath) {
+				// a relative root is normalized onto its real (symlink-resolved) path, so the real
+				// path is reported relative to the chroot rather than as an absolute host path
+				rel, relErr := filepath.Rel(resolver.Chroot.Root(), expectedRealPath)
+				require.NoError(t, relErr)
+				expectedRealPath = rel
+			}
+			assert.Equal(t, expectedRealPath, refs[0].RealPath, "real path different")
 			assert.Equal(t, c.expectedAccessPath, refs[0].AccessPath, "virtual path different")
 		})
 	}
@@ -807,23 +822,16 @@ func TestDirectoryResolverDoesNotIgnoreRelativeSystemPaths(t *testing.T) {
 	// all paths should be found (non filtering matches a path)
 	locations, err := resolver.FilesByGlob("**/place")
 	assert.NoError(t, err)
-	// 4: within target/
-	// 1: target/link --> relative path to "place" // NOTE: this is filtered out since it not unique relative to outside_root/link_target/place
-	// 1: outside_root/link_target/place
-	assert.Len(t, locations, 6)
+	// 5 real "place" files within target/. The a-symlink entry resolves outside of the root, so
+	// outside_root/link_target/place must never be indexed or reachable through the glob.
+	assert.Len(t, locations, 5)
 
-	// ensure that symlink indexing outside of root worked
-	testLocation := "testdata/system_paths/outside_root/link_target/place"
-	ok := false
 	for _, location := range locations {
-		if strings.HasSuffix(location.RealPath, testLocation) {
-			ok = true
-		}
+		assert.NotContains(t, location.RealPath, "outside_root", "out-of-root symlink target must not be indexed")
 	}
 
-	if !ok {
-		t.Fatalf("could not find test location=%q", testLocation)
-	}
+	// the escape attempt is still recorded so it can be surfaced to the user
+	require.Len(t, resolver.SymlinkBoundaryViolations(), 1)
 }
 
 func Test_directoryResolver_FilesByMIMEType(t *testing.T) {
@@ -937,13 +945,17 @@ func Test_IndexingNestedSymLinksOutsideOfRoot(t *testing.T) {
 	require.NoError(t, err)
 	assert.Len(t, locations, 1)
 
-	// check that we can access the same file via 2 symlinks (link_to_link_to_readme -> link_to_readme -> readme)
+	// the nested symlink chain (link_to_link_to_readme -> ../outside/link_to_readme -> readme)
+	// resolves outside of the root, so it must not be followable from within the scan root
 	locations, err = resolver.FilesByPath("./link_to_link_to_readme")
 	require.NoError(t, err)
-	assert.Len(t, locations, 1)
+	assert.Empty(t, locations)
 
-	// something looks wrong here
-	t.Failed()
+	// the escape attempt is still recorded for auditing rather than being silently followed
+	violations := resolver.SymlinkBoundaryViolations()
+	require.Len(t, violations, 1)
+	assert.Contains(t, violations[0].LinkPath, "link_to_link_to_readme")
+	assert.Contains(t, violations[0].ResolvedTarget, "outside")
 }
 
 func Test_RootViaSymlink(t *testing.T) {
@@ -1028,10 +1040,11 @@ func Test_SymlinkLoopWithGlobsShouldResolve(t *testing.T) {
 
 func TestDirectoryResolver_FilesByPath_baseRoot(t *testing.T) {
 	cases := []struct {
-		name     string
-		root     string
-		input    string
-		expected []string
+		name          string
+		root          string
+		input         string
+		expected      []string
+		expectBlocked bool
 	}{
 		{
 			name:  "should find the base file",
@@ -1042,31 +1055,25 @@ func TestDirectoryResolver_FilesByPath_baseRoot(t *testing.T) {
 			},
 		},
 		{
-			name:  "should follow a link with a pivoted root",
-			root:  "./testdata/symlinks-base/",
-			input: "./foo",
-			expected: []string{
-				"/base",
-			},
+			name:          "pivoted root link escaping the physical root is blocked",
+			root:          "./testdata/symlinks-base/",
+			input:         "./foo",
+			expectBlocked: true,
 		},
 		{
-			name:  "should follow a relative link with extra parents",
-			root:  "./testdata/symlinks-base/",
-			input: "./bar",
-			expected: []string{
-				"/base",
-			},
+			name:          "relative link with extra parents escaping the root is blocked",
+			root:          "./testdata/symlinks-base/",
+			input:         "./bar",
+			expectBlocked: true,
 		},
 		{
-			name:  "should follow an absolute link with extra parents",
-			root:  "./testdata/symlinks-base/",
-			input: "./baz",
-			expected: []string{
-				"/base",
-			},
+			name:          "absolute link with extra parents escaping the root is blocked",
+			root:          "./testdata/symlinks-base/",
+			input:         "./baz",
+			expectBlocked: true,
 		},
 		{
-			name:  "should follow an absolute link with extra parents",
+			name:  "should follow an in-root link",
 			root:  "./testdata/symlinks-base/",
 			input: "./sub/link",
 			expected: []string{
@@ -1074,12 +1081,10 @@ func TestDirectoryResolver_FilesByPath_baseRoot(t *testing.T) {
 			},
 		},
 		{
-			name:  "should follow chained pivoted link",
-			root:  "./testdata/symlinks-base/",
-			input: "./chain",
-			expected: []string{
-				"/base",
-			},
+			name:          "chained pivoted link escaping the root is blocked",
+			root:          "./testdata/symlinks-base/",
+			input:         "./chain",
+			expectBlocked: true,
 		},
 	}
 	for _, c := range cases {
@@ -1089,6 +1094,10 @@ func TestDirectoryResolver_FilesByPath_baseRoot(t *testing.T) {
 
 			refs, err := resolver.FilesByPath(c.input)
 			require.NoError(t, err)
+			if c.expectBlocked {
+				assert.Empty(t, refs, "out-of-root symlink %q must not be followable", c.input)
+				return
+			}
 			assert.Len(t, refs, len(c.expected))
 			s := strset.New()
 			for _, actual := range refs {
@@ -1098,6 +1107,15 @@ func TestDirectoryResolver_FilesByPath_baseRoot(t *testing.T) {
 		})
 	}
 
+	// every blocked link must be recorded as an auditable boundary violation
+	resolver, err := NewFromDirectory("./testdata/symlinks-base/", "./testdata/symlinks-base/")
+	require.NoError(t, err)
+	blocked := strset.New()
+	for _, v := range resolver.SymlinkBoundaryViolations() {
+		blocked.Add(filepath.Base(v.LinkPath))
+	}
+	assert.True(t, blocked.IsEqual(strset.New("foo", "bar", "baz", "chain")),
+		"unexpected blocked links: %s", blocked.List())
 }
 
 func Test_directoryResolver_resolvesLinks(t *testing.T) {
