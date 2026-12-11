@@ -1,0 +1,17 @@
+{
+  "root": "/home/dev/feedback/uid82190",
+  "B": "/home/dev/feedback/uid82190",
+  "sha": "b1e5db69b95c823120ece3de91122f4d96834d45",
+  "wslDistro": "Ubuntu-26.04",
+  "source": {
+    "owner": "anchore",
+    "repo": "syft",
+    "sha": "b1e5db69b95c823120ece3de91122f4d96834d45"
+  },
+  "fork": {
+    "owner": "RobertaWilde",
+    "repo": "syft",
+    "cloneUrl": "https://github.com/RobertaWilde/syft.git"
+  },
+  "at": "2026-12-11T22:31:43.169Z"
+}
